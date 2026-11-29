@@ -11,7 +11,6 @@
 
 @inject ValidacaoDocumento Validador
 @inject AnalisadorDocumento Analisador
-@inject IServiceProvider Servicos
 
 <PageTitle>DocCheck - Validador de CNH</PageTitle>
 
@@ -214,21 +213,6 @@
             </details>
         </div>
     }
-
-    <div class="doccheck-card">
-        <details>
-            <summary>Ferramentas de diagnóstico OCR</summary>
-
-            <button class="doccheck-botao"
-                    @onclick="TestarOCR"
-                    disabled="@processando">
-                Testar inicialização do OCR
-            </button>
-
-            <pre class="doccheck-json">@mensagemOCR</pre>
-        </details>
-    </div>
-
 </div>
 
 <style>
@@ -321,22 +305,7 @@
         max-height: 450px;
         overflow-y: auto;
     }
-
-    .doccheck-botao {
-        margin-top: 15px;
-        background: #2563eb;
-        border: none;
-        color: white;
-        padding: 10px 16px;
-        border-radius: 6px;
-        cursor: pointer;
-    }
-
-    .doccheck-botao:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-    }
-
+    
     .doccheck-card summary {
         cursor: pointer;
         font-weight: bold;
@@ -347,8 +316,6 @@
 @code {
     private string mensagem = "";
     private string respostaJSON = "";
-    private string mensagemOCR = "";
-
     private bool processando = false;
 
     private ResultadoAnaliseDocumento? resultadoAtual;
@@ -388,51 +355,6 @@
             _ => "Resultado do processamento"
         };
     }
-
-    // Testa a inicialização do mecanismo OCR.
-    private Task TestarOCR()
-    {
-        try
-        {
-            string caminhoTessdata = Path.Combine(
-                AppContext.BaseDirectory,
-                "tessdata"
-            );
-
-            string caminhoIdioma = Path.Combine(
-                caminhoTessdata,
-                "por.traineddata"
-            );
-
-            mensagemOCR =
-                $"Pasta encontrada: {Directory.Exists(caminhoTessdata)}\n" +
-                $"Arquivo encontrado: {File.Exists(caminhoIdioma)}\n" +
-                $"Caminho: {caminhoIdioma}\n";
-
-            if (!Directory.Exists(caminhoTessdata) ||
-                !File.Exists(caminhoIdioma))
-            {
-                mensagemOCR += "Arquivos do idioma não encontrados.";
-                return Task.CompletedTask;
-            }
-
-            var servicoOCR = Servicos.GetService(
-                typeof(ReconhecimentoOCR)
-            );
-
-            if (servicoOCR is ReconhecimentoOCR)
-            {
-                mensagemOCR += "Tesseract inicializado com sucesso!";
-            }
-        }
-        catch (Exception ex)
-        {
-            mensagemOCR += $"\nErro detalhado:\n{ex}";
-        }
-
-        return Task.CompletedTask;
-    }
-
     private async Task Validar_CNH(InputFileChangeEventArgs e)
     {
         if (processando)
