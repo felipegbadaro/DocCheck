@@ -1,0 +1,463 @@
+using OpenCvSharp;
+using ValidacaoCNH.Models;
+using ValidacaoCNH.Services.Reconhecimento;
+
+namespace ValidacaoCNH.Services;
+
+public class AnalisadorDocumento
+{
+    private readonly PreProcessador preProcessador;
+    private readonly ReconhecimentoOCR servicoOCR;
+    private readonly IWebHostEnvironment ambiente;
+    private readonly Depurador depurador;
+    private readonly ValidadorCnh validadorCnh;
+
+   public AnalisadorDocumento(
+    PreProcessador preProcessador,
+    ReconhecimentoOCR servicoOCR,
+    IWebHostEnvironment ambiente,
+    Depurador depurador,
+    ValidadorCnh validadorCnh
+)
+{
+    this.preProcessador = preProcessador;
+    this.servicoOCR = servicoOCR;
+    this.ambiente = ambiente;
+    this.depurador = depurador;
+    this.validadorCnh = validadorCnh;
+}
+
+    public ResultadoAnaliseDocumento Analisar(byte[] dadosImagem)
+    {
+        var resultado = new ResultadoAnaliseDocumento();
+
+        if (dadosImagem == null || dadosImagem.Length == 0)
+        {
+            resultado.MotivoRejeicao = "A imagem recebida está vazia.";
+            resultado.Mensagem = resultado.MotivoRejeicao;
+            return resultado;
+        }
+
+        // Executa o pré-processamento e preserva seus diagnósticos
+        var processamento = preProcessador.Processar(dadosImagem);
+        using Mat imagemProcessada = processamento.imagemProcessada;
+        using Mat imagemCinza = processamento.imagemCinza;
+        resultado.PerspectivaCorrigidaPeloPreProcessador = processamento.perspectivaCorrigida;
+
+        Console.WriteLine(
+            $"Dimensões da imagem processada: {imagemProcessada.Cols}x{imagemProcessada.Rows}");
+        Console.WriteLine(
+            $"Perspectiva corrigida pelo pré-processamento: {processamento.perspectivaCorrigida}");
+
+        // Calcula o contraste da imagem original
+        Cv2.MeanStdDev(imagemCinza, out _, out var desvioContraste);
+        resultado.NivelContraste = desvioContraste.Val0;
+
+        // Calcula a nitidez original e a nitidez após o pré-processamento
+        resultado.NitidezOriginal = CalcularNitidez(imagemCinza);
+        resultado.NitidezProcessada = CalcularNitidez(imagemProcessada);
+
+        // Carrega a imagem de referência da CNH
+        string caminhoReferencia = Path.Combine(
+            ambiente.WebRootPath,
+            "referencias",
+            "cnh_frente.png");
+
+        using Mat imagemReferencia = Cv2.ImRead(
+            caminhoReferencia,
+            ImreadModes.Color);
+
+        if (imagemReferencia.Empty())
+        {
+            resultado.MotivoRejeicao = "Não foi possível carregar a imagem de referência.";
+            resultado.Mensagem = resultado.MotivoRejeicao;
+            return resultado;
+        }
+
+        // Utiliza as coordenadas da referência, nunca da foto original
+        var layoutCNH = new LayoutCNH();
+        layoutCNH.ValidarDimensoes(imagemReferencia);
+
+        // Preserva os seis recortes de referência existentes no Home.razor
+        SalvarCamposDaReferencia(imagemReferencia, layoutCNH);
+
+        // Prepara a referência para o ORB
+        using Mat referenciaCinza = new Mat();
+        Cv2.CvtColor(imagemReferencia, referenciaCinza, ColorConversionCodes.BGR2GRAY);
+        using Mat referenciaSemRuido = new Mat();
+        Cv2.BilateralFilter(referenciaCinza, referenciaSemRuido, 7, 50, 50);
+        using Mat referenciaCLAHE = new Mat();
+        using var clahe = Cv2.CreateCLAHE(
+            clipLimit: 2.0,
+            tileGridSize: new OpenCvSharp.Size(8, 8));
+        clahe.Apply(referenciaSemRuido, referenciaCLAHE);
+
+        // Cria uma versão com nitidez reforçada para o ORB
+        using Mat imagemDesfocada = new Mat();
+        using Mat imagemNitida = new Mat();
+        Cv2.GaussianBlur(
+            imagemProcessada,
+            imagemDesfocada,
+            new OpenCvSharp.Size(0, 0),
+            3);
+        Cv2.AddWeighted(
+            imagemProcessada,
+            1.5,
+            imagemDesfocada,
+            -0.5,
+            0,
+            imagemNitida);
+
+        // Executa reconhecimento com o algoritmo existente (homografia validada)
+        using var reconhecimento = new ReconhecimentoCNH();
+        reconhecimento.DefinirImagemReferencia(referenciaCLAHE);
+        reconhecimento.DefinirImagemDocumento(imagemNitida);
+        reconhecimento.DetectarPontosEDescritores();
+        reconhecimento.CompararDescritores();
+        reconhecimento.FiltrarCorrespondencias();
+
+        resultado.CorrespondenciasORB = reconhecimento.QuantidadeCorrespondenciasValidas;
+        resultado.PontosReferencia = reconhecimento.QuantidadePontosReferencia;
+        resultado.PontosDocumento = reconhecimento.QuantidadePontosDocumento;
+
+        if (resultado.CorrespondenciasORB < 4)
+        {
+            resultado.MotivoRejeicao = "Menos de quatro correspondências ORB aprovadas pelo teste de Lowe.";
+            resultado.Mensagem = "Documento desconhecido: " + resultado.MotivoRejeicao;
+            return resultado;
+        }
+
+        // Calcula a homografia utilizando RANSAC
+        reconhecimento.CalcularHomografia();
+        resultado.Inliers = reconhecimento.QuantidadeInliers;
+        resultado.PontuacaoORB = reconhecimento.PontuacaoSimilaridade;
+
+        if (!reconhecimento.HomografiaEncontrada || resultado.Inliers < 4)
+        {
+            // A classificação depende da validação geométrica existente no ReconhecimentoCNH.
+            resultado.MotivoRejeicao = reconhecimento.MotivoRejeicaoHomografia;
+            resultado.Mensagem = "Documento desconhecido: " + resultado.MotivoRejeicao;
+            return resultado;
+        }
+
+        // Salva os diagnósticos do ORB, sem repetir o reconhecimento
+        using (Mat referenciaORB = reconhecimento.ObterImagemReferenciaParaORB())
+            depurador.SalvarImagemDiagnostico(referenciaORB, "13_referencia_utilizada_orb.png");
+
+        using (Mat documentoORB = reconhecimento.ObterImagemDocumentoParaORB())
+            depurador.SalvarImagemDiagnostico(documentoORB, "14_documento_utilizado_orb.png");
+
+        using (Mat correspondencias = reconhecimento.GerarImagemCorrespondencias())
+            depurador.SalvarImagemDiagnostico(correspondencias, "10_correspondencias_orb.png");
+
+        using (Mat pontosORB = reconhecimento.GerarImagemPontosORB())
+            depurador.SalvarImagemDiagnostico(pontosORB, "12_pontos_orb.png");
+
+        // Alinha a CNH com a geometria calculada pelo ORB.
+        // Quando possível, aplica a homografia à foto colorida ORIGINAL,
+        // evitando redimensioná-la antes de extrair os dados pelo OCR.
+        // Se o pré-processamento alterou a geometria, mantém o fluxo anterior.
+        using Mat imagemOriginal = Cv2.ImDecode(dadosImagem, ImreadModes.Color);
+        bool podeUsarOriginal = !processamento.perspectivaCorrigida &&
+            !imagemOriginal.Empty() &&
+            imagemOriginal.Width * imagemProcessada.Height ==
+                imagemOriginal.Height * imagemProcessada.Width;
+
+        using Mat imagemAlinhada = new Mat();
+
+        if (podeUsarOriginal)
+        {
+            // Aplica uma única transformação à foto na resolução nativa.
+            using Mat alinhadaAltaResolucao = reconhecimento.AlinharDocumentoAltaResolucao(
+                imagemOriginal,
+                imagemReferencia.Size());
+            alinhadaAltaResolucao.CopyTo(imagemAlinhada);
+        }
+        else
+        {
+            // Mantém o caminho que já funcionava para imagens corrigidas.
+            using Mat alinhadaReduzida = reconhecimento.AlinharDocumento(imagemProcessada);
+            Cv2.Resize(
+                alinhadaReduzida,
+                imagemAlinhada,
+                imagemReferencia.Size(),
+                interpolation: InterpolationFlags.Linear);
+        }
+
+        Console.WriteLine($"OCR utilizando imagem original: {podeUsarOriginal}");
+        Console.WriteLine($"Canais da imagem alinhada: {imagemAlinhada.Channels()}");
+        Console.WriteLine($"Dimensões da imagem alinhada: {imagemAlinhada.Width}x{imagemAlinhada.Height}");
+        Console.WriteLine($"Resolução da foto original: {imagemOriginal.Width}x{imagemOriginal.Height}");
+
+        layoutCNH.ValidarDimensoes(imagemAlinhada);
+        depurador.SalvarImagemDiagnostico(imagemAlinhada, "17_cnh_alinhada_orb.png");
+
+        // Mantém o nome antigo do arquivo de diagnóstico, mas agora a
+        // imagem salva é realmente a imagem alinhada pela homografia
+        depurador.SalvarImagemDiagnostico(imagemAlinhada, "11_cnh_corrigida_homografia.png");
+
+        // Comparação estrutural experimental: usa a imagem ALINHADA,
+        // não a foto meramente redimensionada do código anterior
+        var comparacaoEstrutural = new ComparacaoEstrutural();
+        using Mat mascara = comparacaoEstrutural.CriarMascaraRegioesVariaveis(
+            imagemReferencia.Width,
+            imagemReferencia.Height);
+        depurador.SalvarImagemDiagnostico(mascara, "08_mascara_regioes_variaveis.png");
+
+        using Mat imagemAlinhadaCinza = new Mat();
+        if (imagemAlinhada.Channels() == 1)
+            imagemAlinhada.CopyTo(imagemAlinhadaCinza);
+        else
+            Cv2.CvtColor(imagemAlinhada, imagemAlinhadaCinza, ColorConversionCodes.BGR2GRAY);
+
+        // Aviso: a máscara foi desenhada para outra referência e continua
+        // provisória. Não usar esta pontuação para aprovação automática.
+        resultado.SimilaridadeEstrutural = comparacaoEstrutural.CalcularSimilaridade(
+            referenciaCLAHE,
+            imagemAlinhadaCinza,
+            mascara);
+
+        using (Mat diferenca = comparacaoEstrutural.CriarImagemDiferencasNormalizada(
+            referenciaCLAHE,
+            imagemAlinhadaCinza,
+            mascara))
+        {
+            depurador.SalvarImagemDiagnostico(
+                diferenca,
+                "09_diferenca_estrutural_normalizada.png");
+        }
+
+        // Recorta os seis campos usando somente o LayoutCNH
+        using Mat caixaNome = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.Nome);
+        using Mat caixaCPF = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.CPF);
+        using Mat caixaNascimento = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.Nascimento);
+        using Mat caixaRegistro = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.Registro);
+        using Mat caixaValidade = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.Validade);
+        using Mat caixaCategoria = layoutCNH.RecortarCampo(imagemAlinhada, layoutCNH.Categoria);
+
+        depurador.SalvarImagemDiagnostico(caixaNome, "20_caixa_nome.png");
+        depurador.SalvarImagemDiagnostico(caixaCPF, "21_caixa_cpf.png");
+        depurador.SalvarImagemDiagnostico(caixaNascimento, "22_caixa_nascimento.png");
+        depurador.SalvarImagemDiagnostico(caixaRegistro, "23_caixa_registro.png");
+        depurador.SalvarImagemDiagnostico(caixaValidade, "24_caixa_validade.png");
+        depurador.SalvarImagemDiagnostico(caixaCategoria, "25_caixa_categoria.png");
+
+        // DOC-4: recortes com margem para avaliar o alinhamento local
+        using Mat nomeComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.Nome);
+
+        using Mat cpfComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.CPF);
+
+        using Mat nascimentoComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.Nascimento);
+
+        using Mat registroComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.Registro);
+
+        using Mat validadeComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.Validade);
+
+        using Mat categoriaComMargem =
+            layoutCNH.RecortarCampoComMargem(imagemAlinhada, layoutCNH.Categoria);
+
+        // Salva as novas imagens para comparar com os recortes anteriores
+        depurador.SalvarImagemDiagnostico(nomeComMargem, "50_nome_margem.png");
+        depurador.SalvarImagemDiagnostico(cpfComMargem, "51_cpf_margem.png");
+        depurador.SalvarImagemDiagnostico(nascimentoComMargem, "52_nascimento_margem.png");
+        depurador.SalvarImagemDiagnostico(registroComMargem, "53_registro_margem.png");
+        depurador.SalvarImagemDiagnostico(validadeComMargem, "54_validade_margem.png");
+        depurador.SalvarImagemDiagnostico(categoriaComMargem, "55_categoria_margem.png");
+
+
+
+        // DOC-4: gera imagens para comparar tratamentos do OCR
+        SalvarDiagnosticoOCR(caixaNascimento, "nascimento");
+        SalvarDiagnosticoOCR(caixaRegistro, "registro");
+        SalvarDiagnosticoOCR(caixaValidade, "validade");
+
+
+        // DOC-4: lê seis campos e preserva a confiança individual de cada um
+        var nome = servicoOCR.LerNomeComConfianca(caixaNome);
+        var cpf = servicoOCR.LerCPFComConfianca(caixaCPF);
+        var nascimento = servicoOCR.LerDataNascimentoComConfianca(caixaNascimento);
+        var registro = servicoOCR.LerNumeroRegistroComConfianca(caixaRegistro);
+        var validade = servicoOCR.LerValidadeComConfianca(caixaValidade);
+        var categoria = servicoOCR.LerCategoriaComConfianca(caixaCategoria);
+
+        resultado.Nome = nome.Valor;
+        resultado.CPF = cpf.Valor;
+        resultado.DataNascimento = nascimento.Valor;
+        resultado.NumeroRegistro = registro.Valor;
+        resultado.Validade = validade.Valor;
+        resultado.Categoria = categoria.Valor;
+        resultado.ConfiancaNome = nome.Confianca;
+        resultado.ConfiancaCPF = cpf.Confianca;
+        resultado.ConfiancaDataNascimento = nascimento.Confianca;
+        resultado.ConfiancaNumeroRegistro = registro.Confianca;
+        resultado.ConfiancaValidade = validade.Confianca;
+        resultado.ConfiancaCategoria = categoria.Confianca;
+
+        // DOC-3: reconhecer o tipo não significa validar a autenticidade dos dados.
+        // DOC-3: reconhecer o tipo não significa validar a autenticidade dos dados.
+resultado.DocumentoReconhecido = true;
+resultado.TipoDocumento = "CNH";
+resultado.MotivoRejeicao = "";
+
+// DOC-5: executa as validações dos campos extraídos pelo OCR
+validadorCnh.Validar(resultado);
+
+return resultado;
+
+
+    }
+
+    private void SalvarCamposDaReferencia(Mat referencia, LayoutCNH layout)
+    {
+        using Mat nome = layout.RecortarCampo(referencia, layout.Nome);
+        using Mat cpf = layout.RecortarCampo(referencia, layout.CPF);
+        using Mat nascimento = layout.RecortarCampo(referencia, layout.Nascimento);
+        using Mat registro = layout.RecortarCampo(referencia, layout.Registro);
+        using Mat validade = layout.RecortarCampo(referencia, layout.Validade);
+        using Mat categoria = layout.RecortarCampo(referencia, layout.Categoria);
+
+        depurador.SalvarImagemDiagnostico(nome, "30_referencia_nome.png");
+        depurador.SalvarImagemDiagnostico(cpf, "31_referencia_cpf.png");
+        depurador.SalvarImagemDiagnostico(nascimento, "32_referencia_nascimento.png");
+        depurador.SalvarImagemDiagnostico(registro, "33_referencia_registro.png");
+        depurador.SalvarImagemDiagnostico(validade, "34_referencia_validade.png");
+        depurador.SalvarImagemDiagnostico(categoria, "35_referencia_categoria.png");
+    }
+
+    private static double CalcularNitidez(Mat imagem)
+    {
+        using Mat laplaciano = new Mat();
+        Cv2.Laplacian(imagem, laplaciano, MatType.CV_64F);
+        Cv2.MeanStdDev(laplaciano, out _, out var desvio);
+        return Math.Pow(desvio.Val0, 2);
+    }
+
+
+    // DOC-4: compara diferentes tratamentos dos campos da CNH
+    private void SalvarDiagnosticoOCR(Mat imagem, string campo)
+    {
+        // Converte o recorte para escala de cinza
+        using Mat cinza = new Mat();
+
+        if (imagem.Channels() == 1)
+        {
+            imagem.CopyTo(cinza);
+        }
+        else
+        {
+            Cv2.CvtColor(
+                imagem,
+                cinza,
+                ColorConversionCodes.BGR2GRAY
+            );
+        }
+
+        // Amplia os caracteres para facilitar a visualização
+        using Mat ampliada = new Mat();
+
+        Cv2.Resize(
+            cinza,
+            ampliada,
+            new OpenCvSharp.Size(
+                cinza.Width * 3,
+                cinza.Height * 3
+            ),
+            interpolation: InterpolationFlags.Cubic
+        );
+
+        depurador.SalvarImagemDiagnostico(
+            ampliada,
+            $"40_{campo}_ampliada.png"
+        );
+
+        // Aplica binarização automática com Otsu
+        using Mat otsu = new Mat();
+
+        Cv2.Threshold(
+            ampliada,
+            otsu,
+            0,
+            255,
+            ThresholdTypes.Binary | ThresholdTypes.Otsu
+        );
+
+        depurador.SalvarImagemDiagnostico(
+            otsu,
+            $"41_{campo}_otsu.png"
+        );
+
+        // Aplica binarização adaptativa
+        using Mat adaptativa = new Mat();
+
+        Cv2.AdaptiveThreshold(
+            ampliada,
+            adaptativa,
+            255,
+            AdaptiveThresholdTypes.GaussianC,
+            ThresholdTypes.Binary,
+            31,
+            11
+        );
+
+        depurador.SalvarImagemDiagnostico(
+            adaptativa,
+            $"42_{campo}_adaptativa.png"
+        );
+
+        // Separa pixels avermelhados do fundo da CNH
+        if (imagem.Channels() == 3)
+        {
+            using Mat azul = new Mat();
+            using Mat verde = new Mat();
+            using Mat vermelho = new Mat();
+            using Mat maiorFundo = new Mat();
+            using Mat excessoVermelho = new Mat();
+            using Mat mascaraVermelho = new Mat();
+
+            Cv2.ExtractChannel(imagem, azul, 0);
+            Cv2.ExtractChannel(imagem, verde, 1);
+            Cv2.ExtractChannel(imagem, vermelho, 2);
+
+            // Compara vermelho com os outros canais
+            Cv2.Max(azul, verde, maiorFundo);
+
+            Cv2.Subtract(
+                vermelho,
+                maiorFundo,
+                excessoVermelho
+            );
+
+            // Pixels avermelhados ficam pretos
+            Cv2.Threshold(
+                excessoVermelho,
+                mascaraVermelho,
+                15,
+                255,
+                ThresholdTypes.BinaryInv
+            );
+
+            using Mat vermelhoAmpliado = new Mat();
+
+            Cv2.Resize(
+                mascaraVermelho,
+                vermelhoAmpliado,
+                new OpenCvSharp.Size(
+                    imagem.Width * 3,
+                    imagem.Height * 3
+                ),
+                interpolation: InterpolationFlags.Nearest
+            );
+
+            depurador.SalvarImagemDiagnostico(
+                vermelhoAmpliado,
+                $"43_{campo}_vermelho.png"
+            );
+        }
+    }
+
+}

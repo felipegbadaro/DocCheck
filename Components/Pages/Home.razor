@@ -1,0 +1,570 @@
+﻿
+@page "/"
+@rendermode InteractiveServer
+
+@using System.IO
+@using System.Diagnostics
+@using System.Text.Json
+@using Microsoft.AspNetCore.Components.Forms
+@using ValidacaoCNH.Services
+@using ValidacaoCNH.Models
+
+@inject ValidacaoDocumento Validador
+@inject AnalisadorDocumento Analisador
+@inject IServiceProvider Servicos
+
+<PageTitle>DocCheck - Validador de CNH</PageTitle>
+
+<div class="doccheck-container">
+
+    <div class="doccheck-cabecalho">
+        <h1>DocCheck</h1>
+        <p>Validação e reconhecimento de Carteira Nacional de Habilitação</p>
+    </div>
+
+    <div class="doccheck-card">
+        <h3>Enviar documento</h3>
+
+        <p>
+            Selecione uma imagem JPG, PNG ou PDF de até 10 MB.
+            Mantenha o documento inteiro visível e bem iluminado.
+        </p>
+
+        <InputFile OnChange="Validar_CNH"
+                   disabled="@processando"
+                   accept=".jpg,.jpeg,.png,.pdf" />
+
+        @if (processando)
+        {
+            <div class="doccheck-processando">
+                <span>Processando documento...</span>
+            </div>
+        }
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(mensagem) && !processando)
+    {
+        <div class="doccheck-card">
+            <div class="doccheck-status"
+                 style="border-left-color: @CorStatus();">
+
+                <h3 style="color: @CorStatus();">
+                    @TituloStatus()
+                </h3>
+
+                <p>@mensagem</p>
+            </div>
+
+            @if (resultadoAtual != null &&
+                 resultadoAtual.Motivos.Count > 0)
+            {
+                <h4>Observações da análise</h4>
+
+                <ul>
+                    @foreach (string motivo in resultadoAtual.Motivos)
+                    {
+                        <li>@motivo</li>
+                    }
+                </ul>
+            }
+
+            @if (resultadoAtual != null &&
+                 !resultadoAtual.DocumentoReconhecido)
+            {
+                <p class="doccheck-orientacao">
+                    Verifique se o arquivo contém uma CNH legível.
+                    Se necessário, envie uma nova foto.
+                </p>
+            }
+        </div>
+    }
+
+    @if (resultadoAtual != null &&
+         resultadoAtual.DocumentoReconhecido &&
+         !processando)
+    {
+        <div class="doccheck-card">
+
+            <h3>Dados extraídos da CNH</h3>
+
+            <p>
+                <strong>Tipo identificado:</strong>
+                @resultadoAtual.TipoDocumento
+            </p>
+
+            <table class="doccheck-tabela">
+                <thead>
+                    <tr>
+                        <th>Campo</th>
+                        <th>Valor extraído</th>
+                        <th>Confiança OCR</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    <tr>
+                        <td>Nome</td>
+                        <td>@ExibirCampo(resultadoAtual.Nome)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaNome)</td>
+                    </tr>
+
+                    <tr>
+                        <td>CPF</td>
+                        <td>@ExibirCampo(resultadoAtual.CPF)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaCPF)</td>
+                    </tr>
+
+                    <tr>
+                        <td>Nascimento</td>
+                        <td>@ExibirCampo(resultadoAtual.DataNascimento)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaDataNascimento)</td>
+                    </tr>
+
+                    <tr>
+                        <td>Registro</td>
+                        <td>@ExibirCampo(resultadoAtual.NumeroRegistro)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaNumeroRegistro)</td>
+                    </tr>
+
+                    <tr>
+                        <td>Validade</td>
+                        <td>@ExibirCampo(resultadoAtual.Validade)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaValidade)</td>
+                    </tr>
+
+                    <tr>
+                        <td>Categoria</td>
+                        <td>@ExibirCampo(resultadoAtual.Categoria)</td>
+                        <td>@FormatarConfianca(resultadoAtual.ConfiancaCategoria)</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <p class="doccheck-aviso">
+                A confiança OCR indica a estimativa de leitura do texto.
+                Ela não comprova a autenticidade do documento.
+            </p>
+        </div>
+    }
+
+    @if (resultadoAtual != null && !processando)
+    {
+        <div class="doccheck-card">
+            <h3>Detalhes do processamento</h3>
+
+            <p>
+                <strong>Status:</strong>
+                @resultadoAtual.Status
+            </p>
+
+            <p>
+                <strong>Similaridade ORB:</strong>
+                @($"{resultadoAtual.PontuacaoORB:F2}%")
+            </p>
+
+            <p>
+                <strong>Tempo de processamento:</strong>
+                @resultadoAtual.TempoMs ms
+            </p>
+
+            <details>
+                <summary>Ver diagnóstico técnico</summary>
+
+                <p>
+                    Correspondências ORB:
+                    @resultadoAtual.CorrespondenciasORB
+                </p>
+
+                <p>
+                    Inliers:
+                    @resultadoAtual.Inliers
+                </p>
+
+                <p>
+                    Pontos da referência:
+                    @resultadoAtual.PontosReferencia
+                </p>
+
+                <p>
+                    Pontos do documento:
+                    @resultadoAtual.PontosDocumento
+                </p>
+
+                <p>
+                    Perspectiva corrigida:
+                    @(resultadoAtual.PerspectivaCorrigidaPeloPreProcessador
+                        ? "Sim"
+                        : "Não")
+                </p>
+
+                @if (resultadoAtual.SimilaridadeEstrutural.HasValue)
+                {
+                    <p>
+                        Similaridade estrutural experimental:
+                        @($"{resultadoAtual.SimilaridadeEstrutural.Value:F2}%")
+                    </p>
+                }
+            </details>
+        </div>
+
+        <div class="doccheck-card">
+            <details>
+                <summary>Visualizar resposta JSON</summary>
+                <pre class="doccheck-json">@respostaJSON</pre>
+            </details>
+        </div>
+    }
+
+    <div class="doccheck-card">
+        <details>
+            <summary>Ferramentas de diagnóstico OCR</summary>
+
+            <button class="doccheck-botao"
+                    @onclick="TestarOCR"
+                    disabled="@processando">
+                Testar inicialização do OCR
+            </button>
+
+            <pre class="doccheck-json">@mensagemOCR</pre>
+        </details>
+    </div>
+
+</div>
+
+<style>
+    .doccheck-container {
+        max-width: 1000px;
+        margin: 30px auto;
+        padding: 15px;
+        font-family: Arial, sans-serif;
+    }
+
+    .doccheck-cabecalho {
+        text-align: center;
+        margin-bottom: 30px;
+    }
+
+    .doccheck-cabecalho h1 {
+        font-size: 36px;
+        font-weight: bold;
+    }
+
+    .doccheck-cabecalho p {
+        color: #64748b;
+    }
+
+    .doccheck-card {
+        background: #ffffff;
+        color: #1e293b;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 24px;
+        margin-bottom: 20px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+    }
+
+    .doccheck-status {
+        border-left: 5px solid #64748b;
+        padding: 14px;
+        margin-bottom: 15px;
+        background: #f8fafc;
+        border-radius: 5px;
+    }
+
+    .doccheck-status h3 {
+        margin-top: 0;
+    }
+
+    .doccheck-tabela {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 15px;
+    }
+
+    .doccheck-tabela th,
+    .doccheck-tabela td {
+        padding: 12px;
+        border-bottom: 1px solid #e2e8f0;
+        text-align: left;
+        overflow-wrap: anywhere;
+    }
+
+    .doccheck-tabela th {
+        background: #f1f5f9;
+    }
+
+    .doccheck-aviso {
+        font-size: 13px;
+        color: #64748b;
+        margin-top: 15px;
+    }
+
+    .doccheck-orientacao {
+        margin-top: 15px;
+        font-weight: bold;
+    }
+
+    .doccheck-processando {
+        margin-top: 20px;
+        color: #2563eb;
+        font-weight: bold;
+    }
+
+    .doccheck-json {
+        margin-top: 15px;
+        padding: 15px;
+        background: #f1f5f9;
+        color: #1e293b;
+        border-radius: 8px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 450px;
+        overflow-y: auto;
+    }
+
+    .doccheck-botao {
+        margin-top: 15px;
+        background: #2563eb;
+        border: none;
+        color: white;
+        padding: 10px 16px;
+        border-radius: 6px;
+        cursor: pointer;
+    }
+
+    .doccheck-botao:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .doccheck-card summary {
+        cursor: pointer;
+        font-weight: bold;
+        margin: 10px 0;
+    }
+</style>
+
+@code {
+    private string mensagem = "";
+    private string respostaJSON = "";
+    private string mensagemOCR = "";
+
+    private bool processando = false;
+
+    private ResultadoAnaliseDocumento? resultadoAtual;
+
+    // Apresenta valores ausentes sem modificar o resultado original.
+    private static string ExibirCampo(string? valor)
+    {
+        return string.IsNullOrWhiteSpace(valor)
+            ? "Não reconhecido"
+            : valor;
+    }
+
+    // As confianças dos motores OCR são armazenadas entre 0 e 1.
+    private static string FormatarConfianca(double confianca)
+    {
+        return $"{confianca:P2}";
+    }
+
+    private string CorStatus()
+    {
+        return resultadoAtual?.Status switch
+        {
+            "valido" => "#15803d",
+            "invalido" => "#dc2626",
+            "revisao_manual" => "#d97706",
+            _ => "#64748b"
+        };
+    }
+
+    private string TituloStatus()
+    {
+        return resultadoAtual?.Status switch
+        {
+            "valido" => "Dados aprovados nas verificações",
+            "invalido" => "Documento não aceito",
+            "revisao_manual" => "Análise inconclusiva ou revisão necessária",
+            _ => "Resultado do processamento"
+        };
+    }
+
+    // Testa a inicialização do mecanismo OCR.
+    private Task TestarOCR()
+    {
+        try
+        {
+            string caminhoTessdata = Path.Combine(
+                AppContext.BaseDirectory,
+                "tessdata"
+            );
+
+            string caminhoIdioma = Path.Combine(
+                caminhoTessdata,
+                "por.traineddata"
+            );
+
+            mensagemOCR =
+                $"Pasta encontrada: {Directory.Exists(caminhoTessdata)}\n" +
+                $"Arquivo encontrado: {File.Exists(caminhoIdioma)}\n" +
+                $"Caminho: {caminhoIdioma}\n";
+
+            if (!Directory.Exists(caminhoTessdata) ||
+                !File.Exists(caminhoIdioma))
+            {
+                mensagemOCR += "Arquivos do idioma não encontrados.";
+                return Task.CompletedTask;
+            }
+
+            var servicoOCR = Servicos.GetService(
+                typeof(ReconhecimentoOCR)
+            );
+
+            if (servicoOCR is ReconhecimentoOCR)
+            {
+                mensagemOCR += "Tesseract inicializado com sucesso!";
+            }
+        }
+        catch (Exception ex)
+        {
+            mensagemOCR += $"\nErro detalhado:\n{ex}";
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task Validar_CNH(InputFileChangeEventArgs e)
+    {
+        if (processando)
+            return;
+
+        processando = true;
+        mensagem = "Processando CNH...";
+        respostaJSON = "";
+        resultadoAtual = null;
+
+        await InvokeAsync(StateHasChanged);
+
+        var cronometro = Stopwatch.StartNew();
+
+        try
+        {
+            // DOC-1: valida o arquivo e converte a primeira
+            // página de um PDF quando necessário.
+            byte[]? dadosImagem = await Validador.ValidarEConverterAsync(e.File);
+
+            if (dadosImagem == null)
+            {
+                mensagem = "Não foi possível validar o arquivo. " + "Envie uma imagem JPG, PNG ou PDF válida, " + "com tamanho de até 10 MB.";
+
+                return;
+            }
+
+            // Usa o mesmo analisador do endpoint POST /documents.
+            // Mantém o ORB, o OCR e as validações nos serviços.
+            ResultadoAnaliseDocumento resultado =
+                Analisador.Analisar(dadosImagem);
+
+            // Preserva uma revisão manual já sinalizada pelo analisador.
+            // Reproduz a regra atual do endpoint para casos desconhecidos.
+            if (!resultado.DocumentoReconhecido &&
+                resultado.Status != "revisao_manual")
+            {
+                resultado.Status = "invalido";
+
+                if (resultado.Motivos.Count == 0)
+                {
+                    resultado.Motivos.Add(
+                        "Documento não reconhecido como CNH."
+                    );
+                }
+            }
+
+            cronometro.Stop();
+
+            resultado.TempoMs = cronometro.ElapsedMilliseconds;
+            resultadoAtual = resultado;
+
+            mensagem = string.IsNullOrWhiteSpace(resultado.Mensagem)
+                ? "A análise do documento foi concluída."
+                : resultado.Mensagem;
+
+            // DOC-6: mantém o formato dos campos do JSON
+            // compatível com o endpoint POST /documents.
+            var resposta = new
+            {
+                tipo = resultado.TipoDocumento,
+
+                campos = new
+                {
+                    nome = new
+                    {
+                        valor = resultado.Nome,
+                        confianca = resultado.ConfiancaNome
+                    },
+
+                    cpf = new
+                    {
+                        valor = resultado.CPF,
+                        confianca = resultado.ConfiancaCPF
+                    },
+
+                    dataNascimento = new
+                    {
+                        valor = resultado.DataNascimento,
+                        confianca = resultado.ConfiancaDataNascimento
+                    },
+
+                    numeroRegistro = new
+                    {
+                        valor = resultado.NumeroRegistro,
+                        confianca = resultado.ConfiancaNumeroRegistro
+                    },
+
+                    validade = new
+                    {
+                        valor = resultado.Validade,
+                        confianca = resultado.ConfiancaValidade
+                    },
+
+                    categoria = new
+                    {
+                        valor = resultado.Categoria,
+                        confianca = resultado.ConfiancaCategoria
+                    }
+                },
+
+                status = resultado.Status,
+                motivos = resultado.Motivos,
+                mensagem = resultado.Mensagem,
+                pontuacaoORB = resultado.PontuacaoORB,
+                tempo_ms = resultado.TempoMs
+            };
+
+            respostaJSON = JsonSerializer.Serialize(
+                resposta,
+                new JsonSerializerOptions
+                {
+                    WriteIndented = true
+                }
+            );
+        }
+        catch (Exception ex)
+        {
+            mensagem =
+                "Ocorreu um erro durante o processamento do documento. " +
+                "Verifique o arquivo e tente novamente.";
+
+            Console.WriteLine(
+                $"DOC-8: erro no processamento: {ex}"
+            );
+        }
+        finally
+        {
+            cronometro.Stop();
+            processando = false;
+
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+}
